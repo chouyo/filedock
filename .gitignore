@@ -11,6 +11,10 @@ node_modules
 app/node_modules/
 web/node_modules/
 
+# Local toolchain
+/sdk/
+/tools/
+
 # Build output
 dist
 dist-ssr
@@ -70,5 +74,3 @@ coverage/
 # Misc local artifacts
 *.local
 .vite/
-/sdk
-/tools/
