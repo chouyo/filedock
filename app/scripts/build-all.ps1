@@ -3,16 +3,26 @@
 #
 # Usage:
 #   .\scripts\build-all.ps1                        # build all 5 variants
+#   .\scripts\build-all.ps1 -RuntimePath <directory-or-cab> # provide the fixed WebView2 runtime
 #   .\scripts\build-windows.ps1 -Type <type>       # build a single variant (skip | download | embed | offline | fixed)
 
+param([string]$RuntimePath)
+
 $ErrorActionPreference = "Stop"
+
+if ($RuntimePath -and -not [System.IO.Path]::IsPathRooted($RuntimePath)) {
+    $RuntimePath = Join-Path (Get-Location).Path $RuntimePath
+}
 
 $types   = @("skip", "download", "embed", "offline", "fixed")
 $results = @()
 
 foreach ($t in $types) {
-    # fixed's missing-runtime prompt must not block an all-build
-    & "$PSScriptRoot/build-windows.ps1" -Type $t -NoPrompt
+    if ($t -eq "fixed" -and $RuntimePath) {
+        & "$PSScriptRoot/build-windows.ps1" -Type $t -RuntimePath $RuntimePath
+    } else {
+        & "$PSScriptRoot/build-windows.ps1" -Type $t
+    }
     $status = if ($LASTEXITCODE -eq 0) { "OK" } else { "FAILED" }
     $results += [pscustomobject]@{ Type = $t; Status = $status }
 }

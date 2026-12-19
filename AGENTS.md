@@ -52,7 +52,7 @@ Five WebView2 install modes are supported. All use NSIS `currentUser` install mo
 | Type | Config | Size | Offline | Description |
 |---|---|---|---|---|
 | skip | `app/src-tauri/tauri.conf.skip.json` | ~3MB | — | Assumes WebView2 already installed; no installation step |
-| download | `app/src-tauri/tauri.conf.json` (default) | ~3MB | No | Downloads bootstrapper at install time (network required) |
+| download | `app/src-tauri/tauri.conf.download.json` | ~3MB | No | Downloads bootstrapper at install time (network required) |
 | embed | `app/src-tauri/tauri.conf.embed.json` | ~4MB | No | Embeds bootstrapper; downloads runtime at install time |
 | offline | `app/src-tauri/tauri.conf.offline.json` | ~180MB | Yes | Embeds full WebView2 offline installer |
 | fixed | `app/src-tauri/tauri.conf.fixed.json` | ~180MB | Yes | Bundles a fixed/pinned WebView2 runtime |
@@ -76,9 +76,8 @@ Installers are written to `app/src-tauri/target/release/bundle/nsis/` as
 `FileDock_<version>_x64-setup-<type>.exe` (e.g. `FileDock_1.0.0_x64-setup-skip.exe`).
 
 ### fixed prerequisites
-1. Download fixed WebView2 runtime `.cab` from Microsoft.
-2. Extract to `app/src-tauri/webview2-runtime/`.
-3. Build via `app/scripts/build-fixed.ps1`.
+1. Download the Fixed Version x64 WebView2 runtime `.cab` from Microsoft. Evergreen installers and x86 runtimes cannot be used for the x64 build.
+2. Put one x64 CAB or extracted x64 runtime in `app/src-tauri/webview2-runtime/`, or pass the CAB or extracted folder with `-RuntimePath` to `app/scripts/build-fixed.ps1` or `app/scripts/build-all.ps1`. The script temporarily extracts CABs.
 
 ## Config File Locations
 
