@@ -1,10 +1,9 @@
 # Build FileDock with the fixed WebView2 runtime. See build-windows.ps1.
 #
 # Usage:
-#   .\scripts\build-fixed.ps1            # prompts if runtime is missing
-#   .\scripts\build-fixed.ps1 -NoPrompt  # skips the prompt (for build-all / CI)
+#   .\scripts\build-fixed.ps1 -RuntimePath <directory-or-cab>
 
-param([switch]$NoPrompt)
+param([string]$RuntimePath)
 
-& "$PSScriptRoot/build-windows.ps1" -Type fixed -NoPrompt:$NoPrompt
+& "$PSScriptRoot/build-windows.ps1" -Type fixed -RuntimePath $RuntimePath
 exit $LASTEXITCODE

@@ -45,10 +45,6 @@
         "displayLanguageSelector": true,
         "installerIcon": "icons/icon.ico",
         "installerHooks": "nsis/installer-hooks.nsh"
-      },
-      "webviewInstallMode": {
-        "type": "downloadBootstrapper",
-        "silent": true
       }
     }
   },
