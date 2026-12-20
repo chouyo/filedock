@@ -16,10 +16,12 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
   const winRef = useRef<import('@tauri-apps/api/window').Window | null>(null);
 
   useEffect(() => {
+    let disposed = false;
     let unlistenFn: (() => void) | undefined;
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const setup = async () => {
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      if (disposed) return;
       const win = getCurrentWindow();
       winRef.current = win;
       // Resized fires every frame of a live resize; querying isMaximized on each
@@ -28,14 +30,21 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
       const unlisten = await win.onResized(() => {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(async () => {
-          setIsMaximized(await win.isMaximized());
+          const maximized = await win.isMaximized();
+          if (!disposed) setIsMaximized(maximized);
         }, 150);
       });
+      if (disposed) {
+        unlisten();
+        return;
+      }
       unlistenFn = unlisten;
-      setIsMaximized(await win.isMaximized());
+      const maximized = await win.isMaximized();
+      if (!disposed) setIsMaximized(maximized);
     };
-    setup();
+    setup().catch((error: unknown) => console.error('Failed to monitor window size:', error));
     return () => {
+      disposed = true;
       clearTimeout(resizeTimer);
       unlistenFn?.();
     };

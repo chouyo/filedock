@@ -37,6 +37,8 @@ export function App() {
 
   const [showSplash, setShowSplash] = useState(true);
   const [config, setConfig] = useState<Config | null>(null);
+  const configRef = useRef(config);
+  configRef.current = config;
   const [settings, setSettings] = useState<Settings | null>(null);
   // Bumped to make the file table refetch its visible rows.
   const [reloadToken, setReloadToken] = useState(0);
@@ -60,9 +62,9 @@ export function App() {
   const categoryDropRef = useRef<HTMLDivElement>(null);
 
   const categories = useMemo(() => {
-    if (!config) return [];
+    if (!config?.categories) return [];
     return [...config.categories].sort((a, b) => a.order - b.order);
-  }, [config]);
+  }, [config?.categories]);
 
   const activeCategoryId = config?.session.activeCategoryId ?? null;
   const searchText = config?.session.searchText ?? '';
@@ -240,7 +242,9 @@ export function App() {
   });
 
   // ---- Category operations ----
-  const selectCategory = (id: string) => {
+  const selectCategory = useCallback((id: string) => {
+    const config = configRef.current;
+    const activeCategoryId = config?.session.activeCategoryId ?? null;
     const now = Date.now();
     if (lastCategoryClickRef.current.id === id && now - lastCategoryClickRef.current.time < 300) {
       return;
@@ -258,7 +262,7 @@ export function App() {
     if (config) {
       invoke('save_session', { session: { ...config.session, activeCategoryId: id } });
     }
-  };
+  }, [refreshFiles]);
 
   const handleCategorySaved = async () => {
     const cats = await invoke<Category[]>('list_categories');
@@ -300,10 +304,16 @@ export function App() {
     }
   };
 
-  const handleReorder = async (ids: string[]) => {
+  const handleReorder = useCallback(async (ids: string[]) => {
     const cats = await invoke<Category[]>('reorder_categories', { ids });
     setConfig((prev) => (prev ? { ...prev, categories: cats } : prev));
-  };
+  }, []);
+
+  const handleEditCategory = useCallback((cat: Category) => {
+    setEditingCategory(cat);
+    setCategoryDraft(null);
+    setShowCategoryEdit(true);
+  }, []);
 
   // ---- Settings operations ----
   const handleSaveSettings = async (newSettings: Settings) => {
@@ -327,22 +337,23 @@ export function App() {
     handleSaveSettings({ ...settings, columns: cols });
   };
 
-  const handleSearchChange = (text: string) => {
+  const handleSearchChange = useCallback((text: string) => {
     setConfig((prev) =>
       prev ? { ...prev, session: { ...prev.session, searchText: text } } : prev,
     );
     if (searchTimer.current) clearTimeout(searchTimer.current);
     searchTimer.current = setTimeout(() => {
+      const config = configRef.current;
       if (config) {
         invoke('save_session', { session: { ...config.session, searchText: text } });
       }
     }, 500);
-  };
+  }, []);
 
-  const handleClearSearch = () => {
+  const handleClearSearch = useCallback(() => {
     setCategorySearch('');
     handleSearchChange('');
-  };
+  }, [handleSearchChange]);
 
   // Checks the disk fully before reloading, unlike the automatic reloads,
   // which trust the index.
@@ -421,12 +432,8 @@ export function App() {
               onClearSearch={handleClearSearch}
               onSelect={selectCategory}
               onReorder={handleReorder}
-              onEdit={(cat) => {
-                setEditingCategory(cat);
-                setCategoryDraft(null);
-                setShowCategoryEdit(true);
-              }}
-              onDelete={(id) => setDeleteTarget(id)}
+              onEdit={handleEditCategory}
+              onDelete={setDeleteTarget}
             />
             <CategoryDropOverlay state={categoryDrop} />
           </div>

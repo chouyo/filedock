@@ -50,12 +50,24 @@ export function usePagedFiles({
 }: PagedFilesOptions) {
   const key = JSON.stringify([categoryId, search, sortCol, sortDesc]);
   const [view, setView] = useState<ViewState>({ key, total: null, pages: new Map() });
-  const keyRef = useRef(key);
-  const inFlight = useRef(new Set<string>());
+  const [requestCompleted, setRequestCompleted] = useState(0);
+  const request = useRef({ key, generation: 0 });
+  if (request.current.key !== key) {
+    request.current = { key, generation: request.current.generation + 1 };
+  }
+  const inFlight = useRef(false);
+  const failed = useRef<string | null>(null);
+  const mounted = useRef(false);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const onRetryRef = useRef(onRetry);
   onRetryRef.current = onRetry;
-  useEffect(() => () => clearTimeout(retryTimer.current), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(retryTimer.current);
+    };
+  }, []);
 
   // A new view starts empty. Done during render so the old view's rows are
   // never shown under the new key.
@@ -64,8 +76,6 @@ export function usePagedFiles({
     current = { key, total: null, pages: new Map() };
     setView(current);
   }
-  keyRef.current = key;
-
   const tokenRef = useRef(reloadToken);
   useEffect(() => {
     if (tokenRef.current === reloadToken) return;
@@ -82,6 +92,7 @@ export function usePagedFiles({
   }, [reloadToken]);
 
   useEffect(() => {
+    if (inFlight.current) return;
     const total = current.total;
     const first = Math.floor(start / PAGE_SIZE);
     const last =
@@ -90,9 +101,10 @@ export function usePagedFiles({
       if (total !== null && p * PAGE_SIZE >= total && p > 0) break;
       const have = current.pages.get(p);
       if (have && have.token === reloadToken) continue;
-      const flightKey = `${key}|${reloadToken}|${p}`;
-      if (inFlight.current.has(flightKey)) continue;
-      inFlight.current.add(flightKey);
+      const flightKey = `${request.current.generation}|${reloadToken}|${p}`;
+      if (failed.current === flightKey) continue;
+      inFlight.current = true;
+      const generation = request.current.generation;
       invoke<FilePage>('query_files', {
         query: {
           categoryId,
@@ -105,7 +117,7 @@ export function usePagedFiles({
         },
       })
         .then((page) => {
-          if (keyRef.current !== key) return;
+          if (!mounted.current || request.current.generation !== generation) return;
           if (page.retryAfterMs !== undefined && retryTimer.current === undefined) {
             retryTimer.current = setTimeout(() => {
               retryTimer.current = undefined;
@@ -121,13 +133,19 @@ export function usePagedFiles({
             return { ...v, total: page.total, pages };
           });
         })
-        .catch(() => {
-          if (keyRef.current !== key) return;
+        .catch((error: unknown) => {
+          if (!mounted.current || request.current.generation !== generation) return;
+          console.error('File query failed:', error);
+          failed.current = flightKey;
           setView((v) => (v.key === key && v.total === null ? { ...v, total: 0 } : v));
         })
-        .finally(() => inFlight.current.delete(flightKey));
+        .finally(() => {
+          inFlight.current = false;
+          if (mounted.current) setRequestCompleted((n) => n + 1);
+        });
+      break;
     }
-  }, [key, categoryId, search, sortCol, sortDesc, reloadToken, start, end, current]);
+  }, [key, categoryId, search, sortCol, sortDesc, reloadToken, start, end, current, requestCompleted]);
 
   const rowAt = (i: number): FileEntry | undefined =>
     current.pages.get(Math.floor(i / PAGE_SIZE))?.rows[i % PAGE_SIZE];

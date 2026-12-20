@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -24,6 +26,8 @@ const MAX_EXTRA_DELAY: Duration = Duration::from_secs(2);
 /// How often roots that could not be watched (missing directory, no
 /// permission) are tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_QUEUED_EVENTS: usize = 1024;
+const MAX_PENDING_PATHS: usize = 4096;
 /// How often the change journal position is saved (macOS).
 #[cfg(target_os = "macos")]
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
@@ -38,6 +42,49 @@ enum Msg {
     Paths(Vec<PathBuf>),
     /// Events were lost below these paths (all roots when empty).
     Rescan(Vec<PathBuf>),
+    Overflow,
+}
+
+fn enqueue(tx: &SyncSender<Msg>, overflow: &AtomicBool, msg: Msg) {
+    let too_large = match &msg {
+        Msg::Paths(paths) | Msg::Rescan(paths) => paths.len() > MAX_PENDING_PATHS,
+        Msg::Overflow => false,
+    };
+    if too_large || matches!(tx.try_send(msg), Err(TrySendError::Full(_))) {
+        if !overflow.swap(true, Ordering::SeqCst) {
+            eprintln!("watch: event backlog exceeded limit; scheduling full reconciliation");
+        }
+        // Wake a receiver that drained the queue just before the flag was set.
+        let _ = tx.try_send(Msg::Overflow);
+    }
+}
+
+#[derive(Default)]
+struct PendingEvents {
+    paths: HashSet<PathBuf>,
+    rescan: HashSet<PathBuf>,
+    rescan_all: bool,
+    full_scan: bool,
+}
+
+impl PendingEvents {
+    fn add(&mut self, msg: Msg, overflowed: bool) {
+        match msg {
+            Msg::Paths(p) if !self.full_scan => self.paths.extend(p),
+            Msg::Rescan(p) if p.is_empty() => self.rescan_all = true,
+            Msg::Rescan(p) if !self.full_scan => self.rescan.extend(p),
+            _ => {}
+        }
+        if overflowed || self.paths.len() + self.rescan.len() > MAX_PENDING_PATHS {
+            if !self.full_scan {
+                eprintln!("watch: reconciling all roots after event overflow");
+            }
+            self.paths.clear();
+            self.rescan.clear();
+            self.rescan_all = true;
+            self.full_scan = true;
+        }
+    }
 }
 
 /// Paths of the index database itself. Writing the index changes them, so
@@ -48,7 +95,9 @@ fn is_own_file(path: &Path, own_prefix: &str) -> bool {
 
 /// Starts the watcher and its worker thread. Called once at startup.
 pub fn start(app: &AppHandle) {
-    let (tx, rx) = channel::<Msg>();
+    let (tx, rx) = sync_channel::<Msg>(MAX_QUEUED_EVENTS);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_sender = Arc::clone(&overflow);
     let own_prefix = index::Index::default_path().to_string_lossy().into_owned();
     let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let msg = match res {
@@ -67,7 +116,7 @@ pub fn start(app: &AppHandle) {
             }
             Err(e) => Msg::Rescan(e.paths),
         };
-        let _ = tx.send(msg);
+        enqueue(&tx, &overflow_sender, msg);
     });
     let watcher = match watcher {
         Ok(w) => w,
@@ -85,7 +134,7 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::Builder::new()
         .name("file-watch".into())
-        .spawn(move || run(app, rx))
+        .spawn(move || run(app, rx, overflow))
         .expect("spawn file-watch thread");
 }
 
@@ -134,10 +183,8 @@ fn due(first: Instant, last: Instant, debounce: Duration) -> Instant {
     (last + debounce).min(first + debounce + MAX_EXTRA_DELAY)
 }
 
-fn run(app: AppHandle, rx: Receiver<Msg>) {
-    let mut paths: HashSet<PathBuf> = HashSet::new();
-    let mut rescan: HashSet<PathBuf> = HashSet::new();
-    let mut rescan_all = false;
+fn run(app: AppHandle, rx: Receiver<Msg>, overflow: Arc<AtomicBool>) {
+    let mut events = PendingEvents::default();
     // First and latest event of the pending batch.
     let mut pending: Option<(Instant, Instant)> = None;
     let mut last_retry = Instant::now();
@@ -161,15 +208,17 @@ fn run(app: AppHandle, rx: Receiver<Msg>) {
         };
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
-                match msg {
-                    Msg::Paths(p) => paths.extend(p),
-                    Msg::Rescan(p) if p.is_empty() => rescan_all = true,
-                    Msg::Rescan(p) => rescan.extend(p),
-                }
+                events.add(msg, overflow.swap(false, Ordering::SeqCst));
                 let now = Instant::now();
                 pending = Some(pending.map_or((now, now), |(first, _)| (first, now)));
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if overflow.swap(false, Ordering::SeqCst) {
+                    events.add(Msg::Overflow, true);
+                    let now = Instant::now();
+                    pending = Some(pending.map_or((now, now), |(first, _)| (first, now)));
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
@@ -177,12 +226,7 @@ fn run(app: AppHandle, rx: Receiver<Msg>) {
         // cannot postpone the batch forever.
         match pending {
             Some((first, last)) if Instant::now() >= due(first, last, debounce) => {
-                flush(
-                    &app,
-                    std::mem::take(&mut paths),
-                    std::mem::take(&mut rescan),
-                    std::mem::take(&mut rescan_all),
-                );
+                flush(&app, std::mem::take(&mut events));
                 pending = None;
             }
             Some(_) => {}
@@ -221,7 +265,9 @@ impl Checkpoint {
         }
         self.last = Some(Instant::now());
         let state = app.state::<AppState>();
-        let Some(index) = state.index.clone() else { return };
+        let Some(index) = state.index.clone() else {
+            return;
+        };
         if !index.caught_up() {
             self.pending = None;
             return;
@@ -249,7 +295,13 @@ impl Checkpoint {
     }
 }
 
-fn flush(app: &AppHandle, paths: HashSet<PathBuf>, rescan: HashSet<PathBuf>, rescan_all: bool) {
+fn flush(app: &AppHandle, events: PendingEvents) {
+    let PendingEvents {
+        paths,
+        rescan,
+        rescan_all,
+        full_scan,
+    } = events;
     let state = app.state::<AppState>();
     let notify = state.settings.lock().unwrap().auto_refresh_enabled;
     let mut changes: HashSet<Change> = HashSet::new();
@@ -289,7 +341,8 @@ fn flush(app: &AppHandle, paths: HashSet<PathBuf>, rescan: HashSet<PathBuf>, res
         })
         .collect();
     for root in roots {
-        match index.reconcile(&root, Level::Dirs, Duration::ZERO) {
+        let level = if full_scan { Level::Full } else { Level::Dirs };
+        match index.reconcile(&root, level, Duration::ZERO) {
             Ok(true) => {
                 changes.insert(Change::Tree(root.path.clone()));
             }
@@ -299,5 +352,61 @@ fn flush(app: &AppHandle, paths: HashSet<PathBuf>, rescan: HashSet<PathBuf>, res
     }
     if notify {
         index::tasks::notify_changes(app, &changes, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_queue_marks_overflow_without_blocking() {
+        let (tx, rx) = sync_channel(1);
+        let overflow = AtomicBool::new(false);
+        enqueue(&tx, &overflow, Msg::Paths(vec![PathBuf::from("first")]));
+        enqueue(&tx, &overflow, Msg::Paths(vec![PathBuf::from("second")]));
+
+        assert!(overflow.load(Ordering::SeqCst));
+        assert!(
+            matches!(rx.try_recv(), Ok(Msg::Paths(paths)) if paths == [PathBuf::from("first")])
+        );
+    }
+
+    #[test]
+    fn oversized_event_wakes_worker_and_requires_full_scan() {
+        let (tx, rx) = sync_channel(1);
+        let overflow = AtomicBool::new(false);
+        enqueue(
+            &tx,
+            &overflow,
+            Msg::Paths(vec![PathBuf::from("file"); MAX_PENDING_PATHS + 1]),
+        );
+
+        let mut pending = PendingEvents::default();
+        pending.add(
+            rx.try_recv().unwrap(),
+            overflow.swap(false, Ordering::SeqCst),
+        );
+        assert!(pending.full_scan && pending.rescan_all);
+        assert!(pending.paths.is_empty() && pending.rescan.is_empty());
+    }
+
+    #[test]
+    fn pending_paths_are_bounded_and_collapsed_to_full_scan() {
+        let mut pending = PendingEvents::default();
+        pending.add(
+            Msg::Paths(
+                (0..MAX_PENDING_PATHS)
+                    .map(|i| PathBuf::from(i.to_string()))
+                    .collect(),
+            ),
+            false,
+        );
+        assert!(!pending.full_scan);
+        pending.add(Msg::Rescan(vec![PathBuf::from("extra")]), false);
+        pending.add(Msg::Paths(vec![PathBuf::from("later")]), false);
+
+        assert!(pending.full_scan && pending.rescan_all);
+        assert!(pending.paths.is_empty() && pending.rescan.is_empty());
     }
 }

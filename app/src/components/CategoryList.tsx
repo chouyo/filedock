@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import {
   DndContext,
   closestCenter,
@@ -33,7 +33,7 @@ interface CategoryListProps {
   onDelete: (id: string) => void;
 }
 
-export function CategoryList({
+export const CategoryList = memo(function CategoryList({
   categories,
   activeCategoryId,
   searchText,
@@ -127,7 +127,7 @@ export function CategoryList({
       </div>
     </div>
   );
-}
+});
 
 interface SortableCategoryProps {
   category: Category;
