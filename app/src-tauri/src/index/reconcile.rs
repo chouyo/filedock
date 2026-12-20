@@ -31,6 +31,8 @@ pub enum Level {
     Dirs,
     /// Level 3: list every directory again.
     Full,
+    #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+    FullByHandle,
 }
 
 pub enum Status {
@@ -91,20 +93,38 @@ pub fn coarse_times(dirs: &[StoredDir], root: &Root) -> bool {
 }
 
 /// Checks every directory in `dirs` against the disk, in parallel.
-pub fn scan(dirs: &[StoredDir], level: Level) -> Vec<Status> {
+pub fn scan(dirs: &[StoredDir], level: Level) -> std::io::Result<Vec<Status>> {
     dirs.par_iter()
         .map(|d| {
-            if level == Level::Dirs {
-                match std::fs::symlink_metadata(&d.path) {
-                    Ok(m) if !m.is_dir() => return Status::Missing,
-                    Ok(m) if dir_mtime(&m) == d.mtime => return Status::Same,
-                    Ok(_) => {}
-                    Err(_) => return Status::Missing,
+            match std::fs::symlink_metadata(&d.path) {
+                Ok(m) if !m.is_dir() => return Ok(Status::Missing),
+                Ok(m) if level == Level::Dirs && dir_mtime(&m) == d.mtime => {
+                    return Ok(Status::Same)
                 }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Status::Missing),
+                Err(e) => return Err(e),
             }
-            match read_listing(&d.path) {
-                Ok(listing) => Status::Listed(listing),
-                Err(_) => Status::Missing,
+            #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+            let listing = if level == Level::FullByHandle {
+                super::sync::read_listing_by_handle(&d.path)
+            } else {
+                read_listing(&d.path)
+            };
+            #[cfg(not(all(target_os = "windows", any(test, feature = "experimental-usn"))))]
+            let listing = read_listing(&d.path);
+            match listing {
+                Ok(listing) => Ok(Status::Listed(listing)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(&d.path) {
+                        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(Status::Missing)
+                        }
+                        Ok(m) if !m.is_dir() => Ok(Status::Missing),
+                        _ => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
             }
         })
         .collect()
@@ -145,4 +165,36 @@ pub fn apply(
     }
     tx.commit()?;
     Ok(stats.changed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_surfaces_errors_instead_of_treating_them_as_missing() {
+        let dirs = [StoredDir {
+            id: 1,
+            path: PathBuf::from("invalid\0path"),
+            mtime: 0,
+        }];
+        assert!(scan(&dirs, Level::Dirs).is_err());
+        assert!(scan(&dirs, Level::Full).is_err());
+    }
+
+    #[test]
+    fn scan_recognizes_a_directory_replaced_by_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("entry");
+        std::fs::write(&path, "file").unwrap();
+        let dirs = [StoredDir {
+            id: 1,
+            path,
+            mtime: 0,
+        }];
+        assert!(matches!(
+            scan(&dirs, Level::Full).unwrap()[0],
+            Status::Missing
+        ));
+    }
 }

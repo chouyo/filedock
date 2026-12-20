@@ -49,6 +49,35 @@ fn list(index: &Index, c: &Category) -> Vec<FileEntry> {
     index.list(c).unwrap()
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn already_indexed_queries_do_not_wait_for_usn_reconciliation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let category = category("c", vec![target(&data, "*", true)]);
+    let index = std::sync::Arc::new(
+        Index::open(
+            &tmp.path().join("index.db"),
+            std::slice::from_ref(&category),
+        )
+        .unwrap(),
+    );
+    let roots = index.roots_for(&category);
+    index.ensure_indexed(&roots).unwrap();
+    let guard = super::lock(&index.usn_lock);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_index = index.clone();
+    let worker = std::thread::spawn(move || {
+        tx.send(worker_index.ensure_indexed(&roots).is_ok())
+            .unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    drop(guard);
+    worker.join().unwrap();
+    assert_eq!(result.unwrap(), true);
+}
+
 fn assert_same(index: &Index, c: &Category) {
     assert_eq!(
         sorted(list(index, c)),
@@ -310,7 +339,10 @@ fn watcher_events_are_applied_path_by_path() {
     tree(&data);
     let all = category("all", vec![target(&data, "*", true)]);
     let top = category("top", vec![target(&data, "*", false)]);
-    let deep = category("deep", vec![target(&data.join("sub/deep"), "*", true)]);
+    let deep = category(
+        "deep",
+        vec![target(&data.join("sub").join("deep"), "*", true)],
+    );
     let cats = vec![all.clone(), top.clone(), deep.clone()];
     let index = Index::open(&tmp.path().join("index.db"), &cats).unwrap();
     for c in &cats {
@@ -339,12 +371,10 @@ fn watcher_events_are_applied_path_by_path() {
     assert_eq!(check(&ch), (true, true, false));
 
     // Rename inside a nested directory: both paths are reported.
-    fs::rename(data.join("sub/deep/d.jpg"), data.join("sub/deep/d2.jpg")).unwrap();
+    let deep_dir = data.join("sub").join("deep");
+    fs::rename(deep_dir.join("d.jpg"), deep_dir.join("d2.jpg")).unwrap();
     let ch = index
-        .apply_paths(&set(&[
-            data.join("sub/deep/d.jpg"),
-            data.join("sub/deep/d2.jpg"),
-        ]))
+        .apply_paths(&set(&[deep_dir.join("d.jpg"), deep_dir.join("d2.jpg")]))
         .unwrap();
     assert_eq!(check(&ch), (true, false, true));
 

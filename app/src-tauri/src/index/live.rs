@@ -24,23 +24,34 @@ pub enum PathState {
 }
 
 /// Reads the state of each path (no database access).
-pub fn probe(paths: &[PathBuf]) -> Vec<PathState> {
+pub fn probe(paths: &[PathBuf]) -> std::io::Result<Vec<PathState>> {
     paths
         .iter()
         .map(|p| match std::fs::symlink_metadata(p) {
             Ok(m) if m.is_file() => match p.file_name() {
-                Some(name) => PathState::File(FileRow::from_metadata(
+                Some(name) => Ok(PathState::File(FileRow::from_metadata(
                     name.to_string_lossy().into_owned(),
                     &m,
-                )),
-                None => PathState::Gone,
+                ))),
+                None => Ok(PathState::Gone),
             },
             Ok(m) if m.is_dir() => match read_listing(p) {
-                Ok(listing) => PathState::Dir(listing),
-                Err(_) => PathState::Gone,
+                Ok(listing) => Ok(PathState::Dir(listing)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(p) {
+                        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(PathState::Gone)
+                        }
+                        Ok(m) if !m.is_dir() => Ok(PathState::Gone),
+                        _ => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
             },
             // Symlinks are not listed, as in `scan.rs`.
-            _ => PathState::Gone,
+            Ok(_) => Ok(PathState::Gone),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PathState::Gone),
+            Err(e) => Err(e),
         })
         .collect()
 }
@@ -180,4 +191,14 @@ pub fn apply(
     }
     tx.commit()?;
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_surfaces_metadata_errors() {
+        assert!(probe(&[PathBuf::from("invalid\0path")]).is_err());
+    }
 }
