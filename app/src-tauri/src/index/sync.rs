@@ -190,17 +190,14 @@ pub fn clear_root(conn: &Connection, root: &Root) -> IResult<()> {
 
 /// Indexes a directory that appeared (created or moved in) and all its content.
 pub fn insert_subtree(conn: &Connection, roots: &Roots, path: &Path) -> IResult<()> {
-    for entry in walkdir::WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in walkdir::WalkDir::new(path) {
+        let entry = entry?;
         let ft = entry.file_type();
         if ft.is_dir() {
             if roots.tracks_dir(entry.path()) {
                 let id = ensure_dir(conn, roots, entry.path())?;
-                if let Ok(m) = entry.metadata() {
-                    set_dir_mtime(conn, id, dir_mtime(&m))?;
-                }
+                let m = entry.metadata()?;
+                set_dir_mtime(conn, id, dir_mtime(&m))?;
             }
         } else if ft.is_file() {
             let Some(parent) = entry.path().parent() else {
@@ -209,12 +206,13 @@ pub fn insert_subtree(conn: &Connection, roots: &Roots, path: &Path) -> IResult<
             if !roots.tracks_dir(parent) {
                 continue;
             }
-            if let Ok(m) = entry.metadata() {
-                let id = ensure_dir(conn, roots, parent)?;
-                let row =
-                    FileRow::from_metadata(entry.file_name().to_string_lossy().into_owned(), &m);
-                upsert_file(conn, id, &row)?;
-            }
+            #[cfg(all(target_os = "windows", feature = "experimental-usn"))]
+            let m = file_metadata_by_handle(entry.path())?;
+            #[cfg(not(all(target_os = "windows", feature = "experimental-usn")))]
+            let m = entry.metadata()?;
+            let id = ensure_dir(conn, roots, parent)?;
+            let row = FileRow::from_metadata(entry.file_name().to_string_lossy().into_owned(), &m);
+            upsert_file(conn, id, &row)?;
         }
     }
     Ok(())
@@ -229,21 +227,48 @@ pub struct DirListing {
 
 /// Reads one directory level (no database access, so it can run in parallel).
 pub fn read_listing(path: &Path) -> std::io::Result<DirListing> {
+    read_listing_inner(path, false)
+}
+
+#[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+pub fn read_listing_by_handle(path: &Path) -> std::io::Result<DirListing> {
+    read_listing_inner(path, true)
+}
+
+fn read_listing_inner(path: &Path, by_handle: bool) -> std::io::Result<DirListing> {
     let mtime = dir_mtime(&std::fs::symlink_metadata(path)?);
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        let Ok(ft) = entry.file_type() else { continue };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         if ft.is_dir() {
             subdirs.push(entry.path());
         } else if ft.is_file() {
-            if let Ok(m) = entry.metadata() {
-                files.push(FileRow::from_metadata(
-                    entry.file_name().to_string_lossy().into_owned(),
-                    &m,
-                ));
-            }
+            #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+            let metadata = if by_handle {
+                file_metadata_by_handle(&entry.path())
+            } else {
+                entry.metadata()
+            };
+            #[cfg(not(all(target_os = "windows", any(test, feature = "experimental-usn"))))]
+            let metadata = {
+                let _ = by_handle;
+                entry.metadata()
+            };
+            let m = match metadata {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            files.push(FileRow::from_metadata(
+                entry.file_name().to_string_lossy().into_owned(),
+                &m,
+            ));
         }
     }
     Ok(DirListing {
@@ -251,6 +276,16 @@ pub fn read_listing(path: &Path) -> std::io::Result<DirListing> {
         files,
         subdirs,
     })
+}
+
+#[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+fn file_metadata_by_handle(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .open(path)?
+        .metadata()
 }
 
 #[derive(Default, Debug)]

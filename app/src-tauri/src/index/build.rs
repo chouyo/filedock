@@ -94,11 +94,18 @@ fn walk(root: &Root, tx: SyncSender<Vec<Item>>) -> u64 {
         let errors = &errors;
         Box::new(move |result| {
             match result {
-                Ok(entry) => {
-                    if let Some(item) = to_item(&entry) {
-                        batch.push(item);
+                Ok(entry) => match entry.file_type() {
+                    Some(ft) if ft.is_dir() || ft.is_file() => match to_item(&entry) {
+                        Some(item) => batch.push(item),
+                        None => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Some(_) => {}
+                    None => {
+                        errors.fetch_add(1, Ordering::Relaxed);
                     }
-                }
+                },
                 Err(_) => {
                     errors.fetch_add(1, Ordering::Relaxed);
                 }

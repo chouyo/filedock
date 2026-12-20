@@ -19,6 +19,10 @@ mod reconcile;
 mod store;
 mod sync;
 pub mod tasks;
+#[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+mod usn;
+#[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+mod usn_filter;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +50,8 @@ struct ReconcileState {
 }
 
 pub struct Index {
+    #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+    usn_lock: Mutex<()>,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     roots: Mutex<Roots>,
@@ -70,6 +76,8 @@ impl Index {
         let writer = store::open_writer(db_path)?;
         let reader = store::open_reader(db_path)?;
         Ok(Index {
+            #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+            usn_lock: Mutex::new(()),
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             roots: Mutex::new(Roots::from_categories(categories)),
@@ -107,13 +115,22 @@ impl Index {
 
     /// Adopts the roots of a new configuration. Data outside them is removed
     /// by `collect_garbage`; new roots are indexed by `ensure_indexed`.
+    #[cfg(any(not(all(target_os = "windows", feature = "experimental-usn")), test))]
     pub fn set_categories(&self, categories: &[Category]) {
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        let _guard = lock(&self.usn_lock);
+        self.set_categories_locked(categories);
+    }
+
+    fn set_categories_locked(&self, categories: &[Category]) {
         *lock(&self.roots) = Roots::from_categories(categories);
     }
 
     /// Deletes rows no current root tracks, and `roots` entries that are no
     /// longer roots.
     pub fn collect_garbage(&self) -> IResult<()> {
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        let _guard = lock(&self.usn_lock);
         let roots = self.roots();
         let conn = lock(&self.writer);
         let tx = conn.unchecked_transaction()?;
@@ -145,6 +162,19 @@ impl Index {
     /// Indexes those of `wanted` that have no data yet. Returns the roots
     /// that were built.
     pub fn ensure_indexed(&self, wanted: &[Root]) -> IResult<Vec<Root>> {
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        {
+            let roots = self.roots();
+            let stored = indexed_roots(&lock(&self.reader))?;
+            if wanted
+                .iter()
+                .all(|root| stored.contains(root) || !roots.0.contains(root))
+            {
+                return Ok(Vec::new());
+            }
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        let _guard = lock(&self.usn_lock);
         let roots = self.roots();
         let conn = lock(&self.writer);
         let stored = indexed_roots(&conn)?;
@@ -215,6 +245,12 @@ impl Index {
     }
 
     fn reconcile_once(&self, root: &Root, level: Level) -> IResult<bool> {
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        let _guard = lock(&self.usn_lock);
+        self.reconcile_once_locked(root, level)
+    }
+
+    fn reconcile_once_locked(&self, root: &Root, level: Level) -> IResult<bool> {
         let dirs = reconcile::load_dirs(&lock(&self.reader), root)?;
         if dirs.is_empty() {
             // The directory did not exist when it was indexed; build it now
@@ -228,14 +264,18 @@ impl Index {
             }
             build::build_root(&lock(&self.writer), &roots, root)?;
             self.bump();
+            #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+            if level == Level::FullByHandle {
+                self.reconcile_once_locked(root, level)?;
+            }
             return Ok(true);
         }
-        let level = if reconcile::coarse_times(&dirs, root) {
+        let level = if level == Level::Dirs && reconcile::coarse_times(&dirs, root) {
             Level::Full
         } else {
             level
         };
-        let statuses = reconcile::scan(&dirs, level);
+        let statuses = reconcile::scan(&dirs, level)?;
         let roots = self.roots();
         let changed = reconcile::apply(&lock(&self.writer), &roots, &dirs, &statuses)?;
         if changed {
@@ -273,6 +313,12 @@ impl Index {
     /// Applies changes reported by the file watcher for `paths` (any order,
     /// duplicates allowed). Returns what changed.
     pub fn apply_paths(&self, paths: &HashSet<PathBuf>) -> IResult<HashSet<Change>> {
+        #[cfg(all(target_os = "windows", any(test, feature = "experimental-usn")))]
+        let _guard = lock(&self.usn_lock);
+        self.apply_paths_locked(paths)
+    }
+
+    fn apply_paths_locked(&self, paths: &HashSet<PathBuf>) -> IResult<HashSet<Change>> {
         let roots = self.roots();
         // Parents before children, so a re-created tree is inserted top-down.
         let mut paths: Vec<PathBuf> = paths
@@ -286,7 +332,7 @@ impl Index {
         if paths.is_empty() {
             return Ok(HashSet::new());
         }
-        let states = live::probe(&paths);
+        let states = live::probe(&paths)?;
         let changes = live::apply(&lock(&self.writer), &roots, &paths, &states)?;
         if !changes.is_empty() {
             self.bump();
@@ -298,6 +344,7 @@ impl Index {
         self.caught_up.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(target_os = "macos")]
     pub fn caught_up(&self) -> bool {
         self.caught_up.load(Ordering::SeqCst)
     }
@@ -345,6 +392,10 @@ impl Index {
 
     /// Change journal positions saved for indexed roots: `(journal id,
     /// checkpoint)`.
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "windows", any(test, feature = "experimental-usn"))
+    ))]
     pub fn checkpoints(&self) -> IResult<HashMap<Root, (String, u64)>> {
         let conn = lock(&self.reader);
         let mut stmt = conn.prepare_cached(
@@ -365,6 +416,7 @@ impl Index {
 
     /// Records that `root`'s data reflects every change up to `checkpoint`
     /// of journal `journal_id`. Ignored for roots not indexed (yet).
+    #[cfg(target_os = "macos")]
     pub fn set_checkpoint(&self, root: &Root, journal_id: &str, checkpoint: u64) -> IResult<()> {
         lock(&self.writer)
             .prepare_cached(
