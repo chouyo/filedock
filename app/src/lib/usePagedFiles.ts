@@ -150,5 +150,24 @@ export function usePagedFiles({
   const rowAt = (i: number): FileEntry | undefined =>
     current.pages.get(Math.floor(i / PAGE_SIZE))?.rows[i % PAGE_SIZE];
 
-  return { total: current.total, rowAt, loading: current.total === null };
+  let fetching = false;
+  if (current.total !== null) {
+    const first = Math.floor(start / PAGE_SIZE);
+    const last = Math.floor(
+      Math.max(start, Math.min(end, current.total) - 1) / PAGE_SIZE,
+    );
+    for (let page = first; page <= Math.max(first, last); page++) {
+      if (page * PAGE_SIZE >= current.total && page > 0) break;
+      const flightKey = `${request.current.generation}|${reloadToken}|${page}`;
+      if (
+        current.pages.get(page)?.token !== reloadToken &&
+        failed.current !== flightKey
+      ) {
+        fetching = true;
+        break;
+      }
+    }
+  }
+
+  return { total: current.total, rowAt, loading: current.total === null, fetching };
 }

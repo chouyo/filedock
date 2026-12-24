@@ -16,6 +16,7 @@
   "drop.alsoFolders": "Also includes {n} folders, added as directory rules",
 
   "loading.files": "Loading files...",
+  "loading.refreshing": "Refreshing files...",
 
   "toolbar.newCategory": "New Category",
   "toolbar.sortCategories": "Sort Categories",

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { LoaderCircle, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { useI18n } from '../i18n/useI18n';
 import { cn } from '../lib/utils';
 import { ALL_COLUMNS, FLEX_COLUMN_MIN_WIDTH, getColumnDef, type ColumnDef } from '../lib/columns';
@@ -15,8 +15,8 @@ const SETTINGS_COLUMN_WIDTH = 40;
 
 /** Typing pause before the search is sent to the backend. */
 const SEARCH_DEBOUNCE_MS = 150;
-/** Loading overlay only for loads slower than this, so fast ones do not flash. */
-const OVERLAY_DELAY_MS = 200;
+/** Loading status only appears for loads slower than this, so fast ones do not flash. */
+const STATUS_DELAY_MS = 200;
 
 interface FileTableProps {
   /** Scroll resets to the top when this changes (the active category). */
@@ -27,6 +27,7 @@ interface FileTableProps {
   lang: Language;
   searchText: string;
   inFlight: boolean;
+  refreshing: boolean;
   watchActive: boolean;
   onSearchChange: (text: string) => void;
   onClearSearch: () => void;
@@ -38,6 +39,61 @@ interface FileTableProps {
   searchInputRef?: React.RefObject<HTMLInputElement>;
 }
 
+interface FileStatusBarProps {
+  count: number;
+  busy: boolean;
+  refreshing: boolean;
+  watchActive: boolean;
+}
+
+function FileStatusBar({ count, busy, refreshing, watchActive }: FileStatusBarProps) {
+  const { t } = useI18n();
+  const [showLoadingStatus, setShowLoadingStatus] = useState(false);
+  useEffect(() => {
+    if (!busy) {
+      setShowLoadingStatus(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowLoadingStatus(true), STATUS_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
+
+  return (
+    <div className="flex items-center gap-2 px-3 py-1 border-t border-divider shrink-0 text-xs text-ink-secondary">
+      <div className="flex items-center gap-2 min-w-0">
+        {showLoadingStatus && (
+          <span
+            className="flex items-center gap-1.5 whitespace-nowrap"
+            role="status"
+            aria-live="polite"
+          >
+            <LoaderCircle className="animate-spin" size={12} aria-hidden="true" />
+            <span>{t(refreshing ? 'loading.refreshing' : 'loading.files')}</span>
+          </span>
+        )}
+        {(!showLoadingStatus || count > 0) && (
+          <span
+            className={cn(
+              'whitespace-nowrap',
+              showLoadingStatus && 'pl-2 border-l border-divider',
+            )}
+          >
+            {t('files.count', { count })}
+          </span>
+        )}
+      </div>
+      <div className="flex-1" />
+      {watchActive && (
+        <Tooltip content={t('status.watching')} placement="top">
+          <span className="flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+          </span>
+        </Tooltip>
+      )}
+    </div>
+  );
+}
+
 export function FileTable({
   categoryId,
   reloadToken,
@@ -45,6 +101,7 @@ export function FileTable({
   lang,
   searchText,
   inFlight,
+  refreshing,
   watchActive,
   onSearchChange,
   onClearSearch,
@@ -89,7 +146,7 @@ export function FileTable({
     scrollRef,
   });
 
-  const { total, rowAt, loading } = usePagedFiles({
+  const { total, rowAt, loading, fetching } = usePagedFiles({
     categoryId,
     search: query,
     sortCol,
@@ -101,15 +158,7 @@ export function FileTable({
   });
   useEffect(() => setCount(total ?? 0), [total]);
 
-  const [showOverlay, setShowOverlay] = useState(false);
-  useEffect(() => {
-    if (!loading && !inFlight) {
-      setShowOverlay(false);
-      return;
-    }
-    const timer = setTimeout(() => setShowOverlay(true), OVERLAY_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [loading, inFlight]);
+  const busy = loading || fetching || refreshing;
 
   // A different category, query or ordering starts from the top. Reloads
   // keep the scroll position.
@@ -165,7 +214,7 @@ export function FileTable({
           onClick={onRefresh}
           className="p-1.5 rounded hover:bg-hover-bg disabled:opacity-50 text-ink-secondary hover:text-ink transition"
         >
-          <RefreshCw className={cn(inFlight && 'animate-spin')} size={16} />
+          <RefreshCw size={16} />
         </button>
       </div>
 
@@ -277,27 +326,14 @@ export function FileTable({
           </div>
         )}
 
-        {showOverlay && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30 backdrop-blur-sm">
-            <div className="flex flex-col items-center gap-3">
-              <div className="w-10 h-10 border-4 border-accent border-t-transparent rounded-full animate-spin" />
-              <div className="text-sm text-white/80">{t('loading.files')}</div>
-            </div>
-          </div>
-        )}
       </div>
 
-      <div className="flex items-center gap-2 px-3 py-1 border-t border-divider shrink-0 text-xs text-ink-secondary">
-        <span>{t('files.count', { count })}</span>
-        <div className="flex-1" />
-        {watchActive && (
-          <Tooltip content={t('status.watching')} placement="top">
-            <span className="flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
-            </span>
-          </Tooltip>
-        )}
-      </div>
+      <FileStatusBar
+        count={count}
+        busy={busy}
+        refreshing={refreshing}
+        watchActive={watchActive}
+      />
     </div>
   );
 }

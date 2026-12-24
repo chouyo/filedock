@@ -43,7 +43,8 @@ export function App() {
   // Bumped to make the file table refetch its visible rows.
   const [reloadToken, setReloadToken] = useState(0);
   // A manual refresh (full rescan) is running.
-  const [inFlight, setInFlight] = useState(false);
+  const [scanningCategoryId, setScanningCategoryId] = useState<string | null>(null);
+  const inFlight = scanningCategoryId !== null;
   const [categorySearch, setCategorySearch] = useState('');
   const [windowVisible, setWindowVisible] = useState(true);
 
@@ -359,12 +360,15 @@ export function App() {
   // which trust the index.
   const handleManualRefresh = useCallback(() => {
     if (!activeCategoryId || inFlight) return;
-    setInFlight(true);
-    invoke('rescan_category', { categoryId: activeCategoryId })
+    const categoryId = activeCategoryId;
+    setScanningCategoryId(categoryId);
+    invoke('rescan_category', { categoryId })
       .catch(() => {})
       .finally(() => {
-        setInFlight(false);
-        refreshFiles();
+        setScanningCategoryId(null);
+        if (configRef.current?.session.activeCategoryId === categoryId) {
+          refreshFiles();
+        }
       });
   }, [activeCategoryId, inFlight, refreshFiles]);
 
@@ -449,6 +453,7 @@ export function App() {
               lang={lang}
               searchText={searchText}
               inFlight={inFlight}
+              refreshing={scanningCategoryId === activeCategoryId}
               watchActive={watchActive}
               onSearchChange={handleSearchChange}
               onClearSearch={handleClearSearch}

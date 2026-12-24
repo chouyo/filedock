@@ -16,6 +16,7 @@
   "drop.alsoFolders": "另含 {n} 个文件夹，将按目录添加",
 
   "loading.files": "正在加载文件...",
+  "loading.refreshing": "正在刷新文件...",
 
   "toolbar.newCategory": "新建分类",
   "toolbar.sortCategories": "分类排序",
